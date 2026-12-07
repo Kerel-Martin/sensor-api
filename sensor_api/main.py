@@ -6,8 +6,9 @@ import html
 from itertools import count
 from typing import Literal, Optional
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException, Path, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 app = FastAPI(title="Sensor API", version="1.0.0")
@@ -15,12 +16,21 @@ app = FastAPI(title="Sensor API", version="1.0.0")
 # R2: allowed units.
 Unit = Literal["C", "%", "V"]
 
+# Bounds on identifiers, applied to the body, the query and the path alike.
+ID_MIN, ID_MAX = 1, 20
+
+# Security fix (reviewer finding 4): the in-memory store is capped so that an
+# unauthenticated client cannot grow it until the process runs out of memory.
+MAX_READINGS = 10_000
+
 
 class ReadingIn(BaseModel):
     """Body of POST /readings. Pydantic rejects anything else with 422 (R2)."""
 
-    sensor_id: str = Field(min_length=1, max_length=20)
-    value: float = Field(ge=-1000, le=1000)
+    sensor_id: str = Field(min_length=ID_MIN, max_length=ID_MAX)
+    # allow_inf_nan=False (reviewer finding 1): without it, NaN / Infinity slip
+    # past ge/le and blow up the error renderer with a 500 instead of a 422.
+    value: float = Field(ge=-1000, le=1000, allow_inf_nan=False)
     unit: Unit
 
 
@@ -40,28 +50,57 @@ def reset_store() -> None:
     _ids = count(1)
 
 
+@app.exception_handler(RequestValidationError)
+def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """Return 422 for every invalid body (R2).
+
+    FastAPI's default handler echoes the offending value back under "input".
+    When that value is NaN or Infinity, json.dumps(allow_nan=False) raises
+    inside the handler and the client gets a 500. Dropping "input" keeps the
+    response renderable and avoids reflecting attacker-controlled data.
+    """
+    safe = [{k: v for k, v in err.items() if k != "input"} for err in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": safe})
+
+
 @app.post("/readings", status_code=201, response_model=Reading)
 def create_reading(reading: ReadingIn) -> Reading:
     """R1: store a reading and return it with an id."""
     stored = Reading(id=next(_ids), **reading.model_dump())
     _readings.append(stored)
+    if len(_readings) > MAX_READINGS:  # drop the oldest, keep memory bounded
+        del _readings[: len(_readings) - MAX_READINGS]
     return stored
 
 
 @app.get("/readings", response_model=list[Reading])
-def list_readings(sensor_id: Optional[str] = Query(default=None)) -> list[Reading]:
-    """R3: all readings, or only those of one sensor."""
+def list_readings(
+    sensor_id: Optional[str] = Query(default=None, min_length=ID_MIN, max_length=ID_MAX),
+    limit: int = Query(default=1000, ge=1, le=MAX_READINGS),
+    offset: int = Query(default=0, ge=0),
+) -> list[Reading]:
+    """R3: all readings, or only those of one sensor.
+
+    limit/offset (reviewer finding 5) keep one response from growing without
+    bound as the store fills up.
+    """
     if sensor_id is None:
-        return list(_readings)
-    return [r for r in _readings if r.sensor_id == sensor_id]
+        selected = list(_readings)
+    else:
+        selected = [r for r in _readings if r.sensor_id == sensor_id]
+    return selected[offset : offset + limit]
 
 
 @app.get("/stats/{sensor_id}")
-def stats(sensor_id: str) -> dict:
+def stats(
+    sensor_id: str = Path(min_length=ID_MIN, max_length=ID_MAX),
+) -> dict:
     """R4: count, min, max and mean (2 decimals) for one sensor."""
     values = [r.value for r in _readings if r.sensor_id == sensor_id]
     if not values:
-        raise HTTPException(status_code=404, detail=f"Unknown sensor: {sensor_id}")
+        # Constant message (reviewer finding 3): never reflect the caller's
+        # own text back in the error body.
+        raise HTTPException(status_code=404, detail="Unknown sensor")
     return {
         "sensor_id": sensor_id,
         "count": len(values),
